@@ -1378,7 +1378,7 @@ body,
   transform: translate(calc(-50% + var(--label-dx, 0px)), calc(-50% + var(--label-dy, -26px)));
   padding: 2px 7px;
   border-radius: 6px;
-  background: rgba(255, 255, 255, 0.96);
+  background: #ffffff;
   color: #0f172a;
   border: 1.5px solid var(--train-color, #003399);
   border-left-width: 4px;
@@ -1924,7 +1924,9 @@ window.TrainAnimator = (function () {
   let mapRef = null;
   let rendererRef = null;
   let trailLayerGroup = null;
-  let markerLayerGroup = null;
+  let leaderLayerGroup = null;
+  let dotLayerGroup = null;
+  let calloutLayerGroup = null;
 
   let reachableNodes = [];
   let excludedTrains = [];
@@ -2034,6 +2036,9 @@ window.TrainAnimator = (function () {
       transferMinutes: 0,
       segments: [],
       marker: null,
+      leaderMarker: null,
+      dotMarker: null,
+      calloutMarker: null,
       lastStatus: "hidden",
       lastLabelText: "",
       currentOffset: { dx: 52, dy: -26 },
@@ -2090,6 +2095,9 @@ window.TrainAnimator = (function () {
               transferNote: rule.note || "",
               segments: [],
               marker: null,
+      leaderMarker: null,
+      dotMarker: null,
+      calloutMarker: null,
               lastStatus: "hidden",
               lastLabelText: "",
               currentOffset: { dx: 48, dy: -26 },
@@ -2411,30 +2419,67 @@ window.TrainAnimator = (function () {
     `;
   }
 
-  function createMarker(node) {
+  function createMarkers(node) {
     const t = node.train;
     const labelText = t.destination;
-    const html = `
-      <div class="train-marker-wrap is-running${node.isOrigin ? " is-origin" : ""}" style="--train-color:${t.color}; --label-dx:48px; --label-dy:-24px;">
+    const baseClasses = `train-marker-wrap is-running${node.isOrigin ? " is-origin" : ""}`;
+    const baseStyle = `--train-color:${t.color}; --label-dx:48px; --label-dy:-24px;`;
+    const zOffset = node.isOrigin ? 900 : 500;
+
+    const leaderIcon = L.divIcon({
+      className: "leaflet-train-icon",
+      html: `<div class="${baseClasses}" style="${baseStyle}">
         <svg class="train-leader" viewBox="-80 -80 160 160" aria-hidden="true">
           <line x1="0" y1="0" x2="48" y2="-24"></line>
         </svg>
-        <div class="train-dot"></div>
-        <div class="train-callout">${labelText}</div>
-      </div>
-    `;
-    const icon = L.divIcon({
-      className: "leaflet-train-icon",
-      html,
+      </div>`,
       iconSize: [0, 0],
       iconAnchor: [0, 0],
     });
-    const marker = L.marker([35.5075, 139.6176], {
-      icon,
-      zIndexOffset: node.isOrigin ? 900 : 500,
+    const leaderMarker = L.marker([35.5075, 139.6176], {
+      pane: "trainLeadersPane",
+      icon: leaderIcon,
+      interactive: false,
+      keyboard: false,
+      zIndexOffset: zOffset,
     });
-    marker.bindPopup(buildPopupHtml(node));
-    return marker;
+
+    const dotIcon = L.divIcon({
+      className: "leaflet-train-icon",
+      html: `<div class="${baseClasses}" style="${baseStyle}">
+        <div class="train-dot"></div>
+      </div>`,
+      iconSize: [0, 0],
+      iconAnchor: [0, 0],
+    });
+    const dotMarker = L.marker([35.5075, 139.6176], {
+      pane: "trainDotsPane",
+      icon: dotIcon,
+      zIndexOffset: zOffset,
+    });
+    dotMarker.bindPopup(buildPopupHtml(node));
+
+    const calloutIcon = L.divIcon({
+      className: "leaflet-train-icon",
+      html: `<div class="${baseClasses}" style="${baseStyle}">
+        <div class="train-callout">${labelText}</div>
+      </div>`,
+      iconSize: [0, 0],
+      iconAnchor: [0, 0],
+    });
+    const calloutMarker = L.marker([35.5075, 139.6176], {
+      pane: "trainCalloutsPane",
+      icon: calloutIcon,
+      zIndexOffset: zOffset,
+    });
+    calloutMarker.on("click", () => {
+      dotMarker.openPopup();
+    });
+
+    node.leaderMarker = leaderMarker;
+    node.dotMarker = dotMarker;
+    node.calloutMarker = calloutMarker;
+    node.marker = dotMarker;
   }
 
   function estimateLabelSize(text) {
@@ -2453,16 +2498,21 @@ window.TrainAnimator = (function () {
   }
 
   function applyOffsetToMarker(node, dx, dy) {
-    const el = node.marker && node.marker.getElement();
-    if (!el) return;
-    const wrap = el.querySelector(".train-marker-wrap");
-    if (!wrap) return;
-    wrap.style.setProperty("--label-dx", `${dx}px`);
-    wrap.style.setProperty("--label-dy", `${dy}px`);
-    const line = wrap.querySelector(".train-leader line");
-    if (line) {
-      line.setAttribute("x2", String(dx));
-      line.setAttribute("y2", String(dy));
+    const leaderEl = node.leaderMarker && node.leaderMarker.getElement();
+    if (leaderEl) {
+      const line = leaderEl.querySelector(".train-leader line");
+      if (line) {
+        line.setAttribute("x2", String(dx));
+        line.setAttribute("y2", String(dy));
+      }
+    }
+    const calloutEl = node.calloutMarker && node.calloutMarker.getElement();
+    if (calloutEl) {
+      const wrap = calloutEl.querySelector(".train-marker-wrap");
+      if (wrap) {
+        wrap.style.setProperty("--label-dx", `${dx}px`);
+        wrap.style.setProperty("--label-dy", `${dy}px`);
+      }
     }
   }
 
@@ -2546,13 +2596,30 @@ window.TrainAnimator = (function () {
     rendererRef = routeRenderer;
 
     if (trailLayerGroup) mapRef.removeLayer(trailLayerGroup);
-    if (markerLayerGroup) mapRef.removeLayer(markerLayerGroup);
-    if (!mapRef.getPane("trainsPane")) {
-      const p = mapRef.createPane("trainsPane");
-      p.style.zIndex = 650;
+    if (leaderLayerGroup) mapRef.removeLayer(leaderLayerGroup);
+    if (dotLayerGroup) mapRef.removeLayer(dotLayerGroup);
+    if (calloutLayerGroup) mapRef.removeLayer(calloutLayerGroup);
+
+    // Strictly separate panes so callouts ALWAYS render above dots and leader lines across ALL trains:
+    // leader lines (630) < dots (645) < callouts (660)
+    if (!mapRef.getPane("trainLeadersPane")) {
+      const p = mapRef.createPane("trainLeadersPane");
+      p.style.zIndex = 630;
+      p.style.pointerEvents = "none";
     }
+    if (!mapRef.getPane("trainDotsPane")) {
+      const p = mapRef.createPane("trainDotsPane");
+      p.style.zIndex = 645;
+    }
+    if (!mapRef.getPane("trainCalloutsPane")) {
+      const p = mapRef.createPane("trainCalloutsPane");
+      p.style.zIndex = 660;
+    }
+
     trailLayerGroup = L.layerGroup().addTo(mapRef);
-    markerLayerGroup = L.layerGroup().addTo(mapRef);
+    leaderLayerGroup = L.layerGroup().addTo(mapRef);
+    dotLayerGroup = L.layerGroup().addTo(mapRef);
+    calloutLayerGroup = L.layerGroup().addTo(mapRef);
 
     let timetablesData;
     let transfersData;
@@ -2576,9 +2643,9 @@ window.TrainAnimator = (function () {
 
     buildReachableTree(timetablesData, transfersData);
 
-    // Pre-create markers (added to map dynamically when spawned)
+    // Pre-create synchronized markers (added to dedicated panes dynamically when spawned)
     for (const node of reachableNodes) {
-      node.marker = createMarker(node);
+      createMarkers(node);
     }
 
     return getSummary();
@@ -2605,8 +2672,14 @@ window.TrainAnimator = (function () {
       const state = getTrainPositionAt(node, currentTimeSec);
 
       if (state.status === "hidden" || !state.latlng) {
-        if (markerLayerGroup.hasLayer(node.marker)) {
-          markerLayerGroup.removeLayer(node.marker);
+        if (leaderLayerGroup.hasLayer(node.leaderMarker)) {
+          leaderLayerGroup.removeLayer(node.leaderMarker);
+        }
+        if (dotLayerGroup.hasLayer(node.dotMarker)) {
+          dotLayerGroup.removeLayer(node.dotMarker);
+        }
+        if (calloutLayerGroup.hasLayer(node.calloutMarker)) {
+          calloutLayerGroup.removeLayer(node.calloutMarker);
         }
         node.lastStatus = "hidden";
         node.currentLatLng = null;
@@ -2617,9 +2690,17 @@ window.TrainAnimator = (function () {
       else arrivedCount++;
 
       node.currentLatLng = state.latlng;
-      node.marker.setLatLng(state.latlng);
-      if (!markerLayerGroup.hasLayer(node.marker)) {
-        node.marker.addTo(markerLayerGroup);
+      node.leaderMarker.setLatLng(state.latlng);
+      node.dotMarker.setLatLng(state.latlng);
+      node.calloutMarker.setLatLng(state.latlng);
+      if (!leaderLayerGroup.hasLayer(node.leaderMarker)) {
+        node.leaderMarker.addTo(leaderLayerGroup);
+      }
+      if (!dotLayerGroup.hasLayer(node.dotMarker)) {
+        node.dotMarker.addTo(dotLayerGroup);
+      }
+      if (!calloutLayerGroup.hasLayer(node.calloutMarker)) {
+        node.calloutMarker.addTo(calloutLayerGroup);
       }
 
       const finalStop = node.train.stops[node.finalStopIndex];
@@ -2631,20 +2712,24 @@ window.TrainAnimator = (function () {
       if (node.lastStatus !== state.status || node.lastLabelText !== desiredText) {
         node.lastStatus = state.status;
         node.lastLabelText = desiredText;
-        const el = node.marker.getElement();
-        if (el) {
+        const zOff = state.status === "arrived" ? 700 : node.isOrigin ? 900 : 500;
+        const syncedMarkers = [node.leaderMarker, node.dotMarker, node.calloutMarker];
+        for (const m of syncedMarkers) {
+          m.setZIndexOffset(zOff);
+          const el = m.getElement();
+          if (!el) continue;
           const wrap = el.querySelector(".train-marker-wrap");
-          const callout = el.querySelector(".train-callout");
           if (wrap) {
             wrap.classList.toggle("is-arrived", state.status === "arrived");
             wrap.classList.toggle("is-running", state.status === "running");
           }
+        }
+        const calloutEl = node.calloutMarker.getElement();
+        if (calloutEl) {
+          const callout = calloutEl.querySelector(".train-callout");
           if (callout) {
             callout.textContent = desiredText;
           }
-          node.marker.setZIndexOffset(
-            state.status === "arrived" ? 700 : node.isOrigin ? 900 : 500
-          );
         }
         applyOffsetToMarker(node, node.currentOffset.dx, node.currentOffset.dy);
       }
@@ -2693,7 +2778,7 @@ window.TrainAnimator = (function () {
     if (!node) return;
     if (node.currentLatLng) {
       mapRef.panTo(node.currentLatLng, { animate: true });
-      node.marker.openPopup();
+      node.dotMarker.openPopup();
     } else {
       const st = rendererRef.getStation(node.train.stops[node.finalStopIndex].stationId);
       if (st) mapRef.panTo([st.lat, st.lng], { animate: true });

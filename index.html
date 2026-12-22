@@ -1589,8 +1589,8 @@ body,
             <div id="kpi-arrived" class="kpi-value">0</div>
           </div>
           <div class="kpi-card">
-            <div class="kpi-label">接続計</div>
-            <div id="kpi-total" class="kpi-value">18</div>
+            <div class="kpi-label">出現路線</div>
+            <div id="kpi-total" class="kpi-value">1</div>
           </div>
         </div>
 
@@ -1647,6 +1647,8 @@ window.RouteRenderer = (function () {
   const linesById = new Map();
   const linesList = [];
   const stationsById = new Map();
+  const stationMarkersById = new Map();
+  const revealedStationIds = new Set();
 
   function haversineM(lat1, lng1, lat2, lng2) {
     const R = 6371008.8;
@@ -1675,11 +1677,17 @@ window.RouteRenderer = (function () {
     linesById.clear();
     linesList.length = 0;
     stationsById.clear();
+    stationMarkersById.clear();
+    revealedStationIds.clear();
 
     if (routeLayerGroup) mapRef.removeLayer(routeLayerGroup);
     if (stationLayerGroup) mapRef.removeLayer(stationLayerGroup);
 
-    // Custom panes ensure clean z-ordering: lines < stations < train markers
+    // Custom panes ensure clean z-ordering: casing < colored lines < stations < train markers
+    if (!mapRef.getPane("routesCasingPane")) {
+      const p = mapRef.createPane("routesCasingPane");
+      p.style.zIndex = 405;
+    }
     if (!mapRef.getPane("routesPane")) {
       const p = mapRef.createPane("routesPane");
       p.style.zIndex = 410;
@@ -1714,22 +1722,10 @@ window.RouteRenderer = (function () {
       }
     }
 
-    // 1. Draw white casing underneath each route line so colors pop on pale GSI map
+    // 1. Index all railway line geometries (drawn progressively by TrainAnimator to avoid spoilers)
     for (const f of lineFeatures) {
       const props = f.properties || {};
       const coordsLatLng = f.geometry.coordinates.map(([lng, lat]) => [lat, lng]);
-      const isShinkansen = props.lineId === "tokaido_shinkansen";
-
-      L.polyline(coordsLatLng, {
-        pane: "routesPane",
-        color: "#ffffff",
-        weight: isShinkansen ? 7.5 : 5.6,
-        opacity: 0.88,
-        lineJoin: "round",
-        lineCap: "round",
-        interactive: false,
-      }).addTo(routeLayerGroup);
-
       const lineObj = {
         lineId: props.lineId,
         lineName: props.lineName,
@@ -1741,27 +1737,7 @@ window.RouteRenderer = (function () {
       linesList.push(lineObj);
     }
 
-    // 2. Draw colored route lines on top
-    for (const lineObj of linesList) {
-      const isShinkansen = lineObj.lineId === "tokaido_shinkansen";
-      const poly = L.polyline(lineObj.coordsLatLng, {
-        pane: "routesPane",
-        color: lineObj.color,
-        weight: isShinkansen ? 4.6 : 3.2,
-        opacity: isShinkansen ? 0.96 : 0.88,
-        dashArray: isShinkansen ? "10, 5" : null,
-        lineJoin: "round",
-        lineCap: "round",
-      }).addTo(routeLayerGroup);
-
-      poly.bindTooltip(lineObj.lineName, {
-        sticky: true,
-        direction: "top",
-        className: "station-tooltip",
-      });
-    }
-
-    // 3. Draw station points
+    // 2. Build station markers; initially display ONLY the origin station (shinyokohama)
     for (const f of stationFeatures) {
       const props = f.properties || {};
       const [lng, lat] = f.geometry.coordinates;
@@ -1814,7 +1790,12 @@ window.RouteRenderer = (function () {
         offset: [0, -6],
         className: "station-tooltip",
       });
-      marker.addTo(stationLayerGroup);
+      stationMarkersById.set(station.stationId, marker);
+
+      if (station.isOrigin) {
+        marker.addTo(stationLayerGroup);
+        revealedStationIds.add(station.stationId);
+      }
     }
 
     return { lineCount: linesList.length, stationCount: stationsById.size };
@@ -1868,6 +1849,43 @@ window.RouteRenderer = (function () {
     return null;
   }
 
+  function getLine(lineId) {
+    return linesById.get(lineId) || null;
+  }
+
+  function getInitialTrackPrefix(lineId, startStationId, endStationId) {
+    const seg = getSegmentPolyline([lineId], startStationId, endStationId);
+    return seg ? seg.coords : [];
+  }
+
+  function setRevealedStations(stationIdSet) {
+    if (!stationLayerGroup) return;
+    // Always keep the origin station (shinyokohama) visible
+    const desired = new Set(stationIdSet);
+    desired.add("shinyokohama");
+    desired.delete("odawara_pass");
+
+    for (const sid of Array.from(revealedStationIds)) {
+      if (!desired.has(sid)) {
+        const marker = stationMarkersById.get(sid);
+        if (marker && stationLayerGroup.hasLayer(marker)) {
+          stationLayerGroup.removeLayer(marker);
+        }
+        revealedStationIds.delete(sid);
+      }
+    }
+
+    for (const sid of desired) {
+      if (!revealedStationIds.has(sid)) {
+        const marker = stationMarkersById.get(sid);
+        if (marker) {
+          marker.addTo(stationLayerGroup);
+          revealedStationIds.add(sid);
+        }
+      }
+    }
+  }
+
   function getStation(stationId) {
     return stationsById.get(stationId) || null;
   }
@@ -1883,6 +1901,9 @@ window.RouteRenderer = (function () {
   return {
     init,
     getSegmentPolyline,
+    getLine,
+    getInitialTrackPrefix,
+    setRevealedStations,
     getStation,
     getLines,
     getAllStations,
@@ -1902,6 +1923,7 @@ window.RouteRenderer = (function () {
 window.TrainAnimator = (function () {
   let mapRef = null;
   let rendererRef = null;
+  let trailLayerGroup = null;
   let markerLayerGroup = null;
 
   let reachableNodes = [];
@@ -2086,7 +2108,7 @@ window.TrainAnimator = (function () {
     );
     excludedTrains = trains.filter((t) => !bestNodeById.has(t.trainId));
 
-    // Precompute exact polyline segments for every reachable train
+    // Precompute exact polyline segments and progressive trail groups for every reachable train
     firstStartSec = originNode.spawnTimeSec;
     lastArrivalSec = originNode.finalArrSec;
     for (const node of reachableNodes) {
@@ -2105,10 +2127,77 @@ window.TrainAnimator = (function () {
         node.segments.push({
           fromIdx: k,
           toIdx: k + 1,
+          fromStationId: sA.stationId,
+          toStationId: sB.stationId,
           depSec: sA.depSec,
           arrSec: sB.arrSec,
+          lineId: seg ? seg.lineId : t.lineId,
           seg,
         });
+      }
+
+      // Group consecutive segments sharing the same lineId so through-running trains
+      // switch route color naturally at boundary stations (e.g., Hiyoshi / Nishiya).
+      node.trailGroups = [];
+      for (const segObj of node.segments) {
+        const lid = segObj.lineId;
+        const lastGrp = node.trailGroups[node.trailGroups.length - 1];
+        if (lastGrp && lastGrp.lineId === lid) {
+          lastGrp.segments.push(segObj);
+        } else {
+          const lineMeta = rendererRef.getLine(lid);
+          const color = (lineMeta && lineMeta.color) || t.color || "#334155";
+          const lineName = (lineMeta && lineMeta.lineName) || t.name;
+          const isShinkansen = lid === "tokaido_shinkansen";
+
+          const casingPoly = L.polyline([], {
+            pane: "routesCasingPane",
+            color: "#ffffff",
+            weight: isShinkansen ? 7.5 : 5.6,
+            opacity: 0.88,
+            lineJoin: "round",
+            lineCap: "round",
+            interactive: false,
+          });
+          const colorPoly = L.polyline([], {
+            pane: "routesPane",
+            color,
+            weight: isShinkansen ? 4.6 : 3.2,
+            opacity: isShinkansen ? 0.96 : 0.90,
+            dashArray: isShinkansen ? "10, 5" : null,
+            lineJoin: "round",
+            lineCap: "round",
+          });
+          colorPoly.bindTooltip(lineName, {
+            sticky: true,
+            direction: "top",
+            className: "station-tooltip",
+          });
+
+          node.trailGroups.push({
+            lineId: lid,
+            lineName,
+            color,
+            segments: [segObj],
+            prefixCoords: [],
+            casingPoly,
+            colorPoly,
+            visible: false,
+            lastSig: "",
+          });
+        }
+      }
+
+      // Show Shinkansen already-passed prefix (Odawara -> Hiratsuka pass point) at simulation start
+      if (node.isOrigin && node.trailGroups.length > 0) {
+        const prefix = rendererRef.getInitialTrackPrefix(
+          "tokaido_shinkansen",
+          "odawara",
+          "odawara_pass"
+        );
+        if (prefix && prefix.length > 0) {
+          node.trailGroups[0].prefixCoords = prefix;
+        }
       }
     }
   }
@@ -2137,6 +2226,134 @@ window.TrainAnimator = (function () {
     const p0 = seg.coords[lo];
     const p1 = seg.coords[hi];
     return [p0[0] + (p1[0] - p0[0]) * frac, p0[1] + (p1[1] - p0[1]) * frac];
+  }
+
+  function sliceSegmentCoords(seg, ratio) {
+    if (!seg || !seg.coords || seg.coords.length === 0) return [];
+    if (ratio <= 0) return [seg.coords[0]];
+    if (ratio >= 1 || seg.coords.length === 1 || seg.totalDistM <= 0) {
+      return seg.coords;
+    }
+    const targetDist = seg.totalDistM * ratio;
+    const cum = seg.cumDistM;
+    let lo = 0;
+    let hi = cum.length - 1;
+    while (lo < hi - 1) {
+      const mid = (lo + hi) >> 1;
+      if (cum[mid] <= targetDist) lo = mid;
+      else hi = mid;
+    }
+    const d0 = cum[lo];
+    const d1 = cum[hi];
+    const frac = d1 > d0 ? (targetDist - d0) / (d1 - d0) : 0;
+    const p0 = seg.coords[lo];
+    const p1 = seg.coords[hi];
+    const tip = [p0[0] + (p1[0] - p0[0]) * frac, p0[1] + (p1[1] - p0[1]) * frac];
+    const out = seg.coords.slice(0, lo + 1);
+    const prev = out[out.length - 1];
+    if (!prev || prev[0] !== tip[0] || prev[1] !== tip[1]) {
+      out.push(tip);
+    }
+    return out;
+  }
+
+  function appendCoords(target, addition) {
+    if (!addition || addition.length === 0) return;
+    for (let i = 0; i < addition.length; i++) {
+      const pt = addition[i];
+      if (target.length > 0) {
+        const last = target[target.length - 1];
+        if (last[0] === pt[0] && last[1] === pt[1]) continue;
+      }
+      target.push(pt);
+    }
+  }
+
+  function setGroupVisible(grp, coords, sig) {
+    if (!coords || coords.length < 2) {
+      if (grp.visible) {
+        trailLayerGroup.removeLayer(grp.casingPoly);
+        trailLayerGroup.removeLayer(grp.colorPoly);
+        grp.casingPoly.setLatLngs([]);
+        grp.colorPoly.setLatLngs([]);
+        grp.visible = false;
+        grp.lastSig = "";
+      }
+      return;
+    }
+    if (sig !== grp.lastSig) {
+      grp.casingPoly.setLatLngs(coords);
+      grp.colorPoly.setLatLngs(coords);
+      grp.lastSig = sig;
+    }
+    if (!grp.visible) {
+      grp.casingPoly.addTo(trailLayerGroup);
+      grp.colorPoly.addTo(trailLayerGroup);
+      grp.visible = true;
+    }
+  }
+
+  function updateTrainTrails(node, currentTimeSec, revealedStations, revealedLineSet, revealedLineOrder) {
+    const groups = node.trailGroups || [];
+    if (currentTimeSec < node.spawnTimeSec) {
+      for (const grp of groups) setGroupVisible(grp, null, "");
+      return;
+    }
+
+    for (const grp of groups) {
+      const firstSeg = grp.segments[0];
+      if (!firstSeg) {
+        setGroupVisible(grp, null, "");
+        continue;
+      }
+      // Don't reveal a through-line group until the train actually reaches that line's entry stop
+      if (grp.prefixCoords.length === 0 && currentTimeSec < firstSeg.depSec) {
+        setGroupVisible(grp, null, "");
+        continue;
+      }
+
+      const coords = [];
+      if (grp.prefixCoords.length > 0) {
+        appendCoords(coords, grp.prefixCoords);
+      }
+
+      let sigParts = [];
+      for (const segObj of grp.segments) {
+        if (currentTimeSec < segObj.depSec) {
+          break;
+        }
+        revealedStations.add(segObj.fromStationId);
+        if (currentTimeSec >= segObj.arrSec) {
+          appendCoords(coords, segObj.seg ? segObj.seg.coords : null);
+          revealedStations.add(segObj.toStationId);
+          sigParts.push(`${segObj.fromIdx}:1`);
+        } else {
+          const dur = segObj.arrSec - segObj.depSec;
+          const ratio = dur > 0 ? Math.max(0, Math.min(1, (currentTimeSec - segObj.depSec) / dur)) : 1;
+          appendCoords(coords, sliceSegmentCoords(segObj.seg, ratio));
+          sigParts.push(`${segObj.fromIdx}:${ratio.toFixed(4)}`);
+          break;
+        }
+      }
+
+      if (coords.length >= 2) {
+        setGroupVisible(grp, coords, sigParts.join(","));
+        if (!revealedLineSet.has(grp.lineId)) {
+          revealedLineSet.add(grp.lineId);
+          revealedLineOrder.push(grp.lineId);
+        }
+      } else {
+        setGroupVisible(grp, null, "");
+        // Even if train is sitting right at departure station (spawnTimeSec === depSec), reveal its origin station and line legend
+        if (currentTimeSec >= firstSeg.depSec) {
+          revealedStations.add(firstSeg.fromStationId);
+          if (!revealedLineSet.has(grp.lineId)) {
+            revealedLineSet.add(grp.lineId);
+            revealedLineOrder.push(grp.lineId);
+          }
+        }
+      }
+    }
   }
 
   function getTrainPositionAt(node, currentTimeSec) {
@@ -2328,11 +2545,13 @@ window.TrainAnimator = (function () {
     mapRef = map;
     rendererRef = routeRenderer;
 
+    if (trailLayerGroup) mapRef.removeLayer(trailLayerGroup);
     if (markerLayerGroup) mapRef.removeLayer(markerLayerGroup);
     if (!mapRef.getPane("trainsPane")) {
       const p = mapRef.createPane("trainsPane");
       p.style.zIndex = 650;
     }
+    trailLayerGroup = L.layerGroup().addTo(mapRef);
     markerLayerGroup = L.layerGroup().addTo(mapRef);
 
     let timetablesData;
@@ -2368,14 +2587,25 @@ window.TrainAnimator = (function () {
   function update(currentTimeSec, forceLayout = false) {
     frameCounter++;
     const visibleNodes = [];
+    const revealedStations = new Set(["shinyokohama"]);
+    const revealedLineSet = new Set();
+    const revealedLineOrder = [];
     let runningCount = 0;
     let arrivedCount = 0;
 
     for (const node of reachableNodes) {
+      updateTrainTrails(
+        node,
+        currentTimeSec,
+        revealedStations,
+        revealedLineSet,
+        revealedLineOrder
+      );
+
       const state = getTrainPositionAt(node, currentTimeSec);
 
       if (state.status === "hidden" || !state.latlng) {
-        if (mapRef.hasLayer(node.marker)) {
+        if (markerLayerGroup.hasLayer(node.marker)) {
           markerLayerGroup.removeLayer(node.marker);
         }
         node.lastStatus = "hidden";
@@ -2422,15 +2652,27 @@ window.TrainAnimator = (function () {
       visibleNodes.push(node);
     }
 
+    rendererRef.setRevealedStations(revealedStations);
+
     if (forceLayout || frameCounter % 4 === 1) {
       resolveCalloutOffsets(visibleNodes);
     }
+
+    const visibleExcludedNames = excludedTrains
+      .filter((t) => t.stops[0].depSec <= currentTimeSec)
+      .map((t) => `${t.destination}(${t.stops[0].dep}発)`);
+
+    // Always count odawara_pass excluded from station count
+    revealedStations.delete("odawara_pass");
 
     return {
       runningCount,
       arrivedCount,
       totalCount: reachableNodes.length,
       visibleNodes,
+      revealedLineIds: revealedLineOrder,
+      reachedStationCount: revealedStations.size,
+      visibleExcludedNames,
     };
   }
 
@@ -2486,7 +2728,9 @@ window.TrainAnimator = (function () {
   let speedMultiplier = 60;
   let lastFrameTs = null;
   let rafId = null;
-  let lastListSignature = "";
+  let lastListSignature = null;
+  let lastLegendSignature = null;
+  let lastExcludedSignature = null;
   let mapInstance = null;
 
   // DOM refs
@@ -2603,10 +2847,12 @@ window.TrainAnimator = (function () {
     const stats = window.TrainAnimator.update(currentTimeSec, forceLayout);
     elKpiActive.textContent = String(stats.runningCount);
     elKpiArrived.textContent = String(stats.arrivedCount);
-    elKpiTotal.textContent = String(stats.totalCount);
+    elKpiTotal.textContent = String(stats.revealedLineIds.length);
 
     updateStatusBadge(stats.arrivedCount, stats.totalCount);
     renderReachedList(stats.visibleNodes);
+    renderLegend(stats.revealedLineIds);
+    renderExcluded(stats.visibleExcludedNames);
   }
 
   function syncPlayUI() {
@@ -2646,7 +2892,9 @@ window.TrainAnimator = (function () {
     pausePlayback();
     if (mapInstance) mapInstance.closePopup();
     currentTimeSec = START_SEC;
-    lastListSignature = "";
+    lastListSignature = null;
+    lastLegendSignature = null;
+    lastExcludedSignature = null;
     renderFrame(true);
   }
 
@@ -2667,11 +2915,22 @@ window.TrainAnimator = (function () {
     rafId = window.requestAnimationFrame(tick);
   }
 
-  function renderLegend() {
-    const lines = window.RouteRenderer.getLines();
+  function renderLegend(revealedLineIds) {
+    const ids = revealedLineIds || [];
+    const sig = ids.join("|");
+    if (sig === lastLegendSignature) return;
+    lastLegendSignature = sig;
+
+    if (ids.length === 0) {
+      elLegend.innerHTML = '<div class="empty-hint">まだ路線は出現していません。</div>';
+      return;
+    }
+
     const seen = new Set();
     const frag = document.createDocumentFragment();
-    for (const line of lines) {
+    for (const lid of ids) {
+      const line = window.RouteRenderer.getLine(lid);
+      if (!line) continue;
       const key = `${line.lineName}:${line.color}`;
       if (seen.has(key)) continue;
       seen.add(key);
@@ -2682,6 +2941,21 @@ window.TrainAnimator = (function () {
     }
     elLegend.innerHTML = "";
     elLegend.appendChild(frag);
+  }
+
+  function renderExcluded(visibleExcludedNames) {
+    const names = visibleExcludedNames || [];
+    const sig = names.join("|");
+    if (sig === lastExcludedSignature) return;
+    lastExcludedSignature = sig;
+
+    if (names.length === 0) {
+      elExcluded.textContent = "";
+      elExcluded.style.display = "none";
+      return;
+    }
+    elExcluded.style.display = "";
+    elExcluded.textContent = `※乗換時間不足により見送り: ${names.length}本（${names.join(" / ")}）`;
   }
 
   async function bootstrap() {
@@ -2710,9 +2984,6 @@ window.TrainAnimator = (function () {
       elTimeSlider.min = String(START_SEC);
       elTimeSlider.max = String(endSec);
       elTimeSlider.value = String(START_SEC);
-
-      elExcluded.textContent = `※乗換時間不足により自動除外: ${summary.excludedCount}本（${summary.excludedNames.join(" / ")}）`;
-      renderLegend();
 
       // Recompute callout offsets cleanly after zoom or pan
       map.on("zoomend moveend", () => renderFrame(true));
